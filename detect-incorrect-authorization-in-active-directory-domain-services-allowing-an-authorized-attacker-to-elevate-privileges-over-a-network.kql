@@ -1,0 +1,53 @@
+//Detect incorrect authorization in Active Directory Domain Services allows an authorized attacker to elevate privileges over a network. CVE-2026-118148
+// Fixed in November 2026 Microsoft cumulative security updates KB5131077
+// Author: Wambua Thyaka
+
+let timeframe = 1h;
+
+// Step 1: Find writes to msDS-HostServiceAccount on a computer object
+let hostServiceAccountWrites =
+    IdentityDirectoryEvents
+    | where Timestamp > ago(timeframe)
+    | where ActionType == "AttributeUpdated"
+    | extend AttributeName = tostring(AdditionalFields.AttributeLDAPDisplayName) // Access nested field
+    | where AttributeName == "msDS-HostServiceAccount"
+    | extend ComputerDN = tostring(AdditionalFields.TargetObjectName) 
+    | extend Actor = tostring(AdditionalFields.ActorAccountName)
+    | project WriteTime = Timestamp, ComputerDN, Actor;
+
+// Step 2: Find renames of the same computer object shortly after the write
+// Note: Renames may still use a different ActionType; verify in your environment.
+let computerRenames =
+    IdentityDirectoryEvents
+    | where Timestamp > ago(timeframe)
+    | where ActionType == "Computer account changed" 
+    | extend ComputerDN = tostring(AdditionalFields.TargetObjectName)
+    | extend Actor = tostring(AdditionalFields.ActorAccountName)
+    | project RenameTime = Timestamp, ComputerDN, Actor;
+
+// Step 3: Find changes to servicePrincipalName on a managed service account
+let spnChanges =
+    IdentityDirectoryEvents
+    | where Timestamp > ago(timeframe)
+    | where ActionType == "AttributeUpdated"
+    | extend AttributeName = tostring(AdditionalFields.AttributeLDAPDisplayName)
+    | where AttributeName == "servicePrincipalName"
+    | extend ObjectClass = tostring(AdditionalFields.TargetObjectClass) 
+    | where ObjectClass == "msDS-ManagedServiceAccount"
+    | extend SmsaDN = tostring(AdditionalFields.TargetObjectName)
+    | extend Actor = tostring(AdditionalFields.ActorAccountName)
+    | project SpnChangeTime = Timestamp, SmsaDN, Actor;
+
+// Correlate the three steps
+hostServiceAccountWrites
+| join kind=inner (computerRenames) on ComputerDN, Actor
+| where RenameTime between (WriteTime .. WriteTime + 30m)
+| join kind=inner (spnChanges) on Actor
+| where SpnChangeTime between (RenameTime .. RenameTime + 30m)
+| project
+    StartTime = WriteTime,
+    EndTime = SpnChangeTime,
+    Actor,
+    ComputerDN,
+    SmsaDN,
+    Alert = "CVE-2026-118148: Potential sMSA SPN-Jacking Hijack"
